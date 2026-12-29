@@ -37,6 +37,14 @@ function updateTelemetryUI(data) {
   if (data.stage) {
     byId("m-stage").textContent = data.stage;
   }
+  if (data.baysSnapshot) {
+    const s = data.baysSnapshot;
+    const summary = s.bays
+      .map((b) => `${b.name}: ${b.occupied ? `RESERVED (${b.occupiedBy})` : "OPEN"}`)
+      .join(" | ");
+    const el = byId("bays-box");
+    if (el) el.textContent = `[Occupied: ${s.totalOccupied}/${s.bays.length} · Queued: ${s.totalQueued}] ${summary}`;
+  }
 }
 
 async function sendTurn(utterance) {
@@ -95,25 +103,32 @@ document.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => sendTurn(btn.dataset.text));
   });
   byId("btn-reset").addEventListener("click", async () => {
-    await fetch("/api/reset-sim", { method: "POST" });
+    const res = await fetch("/api/reset-sim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callSid: "SIM-CALL-001" }),
+    });
+    const d = await res.json();
     byId("transcript-log").innerHTML =
       `<div class="msg agent"><strong>TriagePulse:</strong> Hello, this is TriagePulse Clinical Intake. Please tell me your main symptom so I can route you to the fastest safe care.</div>`;
     byId("m-bay").textContent = "Awaiting Intake";
     byId("m-cmu").textContent = "—";
     byId("m-wait").textContent = "— min";
-    byId("m-stage").textContent = "CONNECTED";
+    byId("m-stage").textContent = "COLLECTING_COMPLAINT";
     byId("esi-badge").textContent = "UNASSESSED";
     byId("esi-badge").className = "esi-badge esi-unassessed";
     byId("ttft-pill").textContent = "TTFT: — ms";
     byId("barge-pill").textContent = "Barge-Ins: 0";
     byId("flags-box").textContent = "No red-flag symptoms detected yet.";
+    if (d.baysSnapshot) updateTelemetryUI({ baysSnapshot: d.baysSnapshot });
   });
   byId("btn-surge-demo")?.addEventListener("click", async () => {
     const res = await fetch("/api/surge-demo", { method: "POST" });
     const d = await res.json();
     if (d.ok) {
+      const xover = d.crossoverEvent ? ` | Crossover: ${d.crossoverEvent.explanation}` : "";
       byId("surge-box").textContent =
-        `FIFO Weighted Wait Cost: $${d.fifo.totalWeightedWaitCostUsd} -> Smith cμ-Rule: $${d.cMu.totalWeightedWaitCostUsd} (Saves $${d.savingsUsd} / -${d.savingsPct}%!). Optimal order: ${d.cMu.schedule.map((s) => `${s.id} [ESI-${s.esiLevel}, cμ=${s.cMuScore}]`).join(" -> ")}`;
+        `Convex Clinical Harm C(w)=a·w^p — FIFO: ${d.fifo.totalConvexHarm} -> Static Smith cμ: ${d.staticCMu.totalConvexHarm} -> Van Mieghem Gcμ: ${d.vanMieghemGcMu.totalConvexHarm} (-${d.harmSavedVsFifoPct}% vs FIFO!)${xover}`;
     }
   });
 });

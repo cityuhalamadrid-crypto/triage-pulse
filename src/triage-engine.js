@@ -1,26 +1,20 @@
-// TriagePulse Clinical Intake Prototype & Smith c*mu Priority Queue Scheduler (v2 — Codex Audited).
+// TriagePulse Clinical Intake Prototype & Explicit Dialogue State Machine (v3 — Van Mieghem Gc*mu).
 // Paper-to-Software Grounding:
 // 1. ESI-Inspired Deterministic Intake Rules (UNASSESSED -> Level 1..5) with negation handling,
 //    temperature-context checks, and longitudinal pain escalation tracking.
-// 2. Classical Smith (1956) / Management Science c*mu Priority Queue Scheduler:
-//    Prioritizes COMPETING patients within hard clinical-tier eligibility constraints
-//    (ESI-1/2 are NEVER downgraded to Telehealth when ER bays are full) and quantifies
-//    exact weighted holding-cost savings of c*mu vs FIFO.
+// 2. Explicit Dialogue State Machine (COLLECTING_COMPLAINT -> AWAITING_PAIN_SCORE /
+//    AWAITING_TRANSFER_CONFIRMATION / AWAITING_CALLBACK_CONSENT -> QUEUED / HANDOFF_REQUESTED / CLOSED).
+// 3. Connected to Stateful ClinicalBayScheduler + Van Mieghem (1995) Generalized Gc*mu Engine.
 
-export function createInitialBays() {
-  return [
-    { id: "er-resus-1", name: "ER Resuscitation Bay 1", tier: "ESI_1_2", serviceRatePerHr: 1.5, occupiedBy: null },
-    { id: "er-acute-2", name: "ER Acute Care Bay 2", tier: "ESI_1_2", serviceRatePerHr: 1.2, occupiedBy: null },
-    { id: "urgent-fast-1", name: "Urgent Care Fast-Track A", tier: "ESI_3", serviceRatePerHr: 2.8, occupiedBy: null },
-    { id: "urgent-fast-2", name: "Urgent Care Fast-Track B", tier: "ESI_3", serviceRatePerHr: 2.5, occupiedBy: null },
-    { id: "tele-nurse-1", name: "Telehealth RN Callback Desk", tier: "ESI_4_5", serviceRatePerHr: 5.5, occupiedBy: null },
-  ];
-}
+import {
+  ClinicalBayScheduler,
+  createInitialBays,
+  simulateVanMieghemSurge,
+} from "./scheduler.js";
 
+export { ClinicalBayScheduler, createInitialBays, simulateVanMieghemSurge };
 export const CLINICAL_BAYS = createInitialBays();
 
-// Strip explicit negated symptom clauses before red-flag matching
-// (e.g., "no chest pain", "denies shortness of breath", "not having trouble breathing").
 export function stripNegatedClauses(text) {
   return String(text || "").replace(
     /\b(?:no|not|never|without|denies|denied|negative for)\s+(?:any\s+|having\s+|experiencing\s+|feeling\s+)?(?:chest pain|crushing chest|chest tightness|shortness of breath|trouble breathing|stroke|heavy bleeding|seizure|fever|vomiting|abdominal pain|dizziness)\b/gi,
@@ -33,6 +27,7 @@ const RED_FLAG_RULES = [
     id: "airway_or_unresponsive",
     esiLevel: 1,
     holdingCostPerHr: 1000,
+    convexityP: 2.2,
     expectedServiceHrs: 0.75,
     label: "Unresponsive / Not Breathing / Immediate Airway Threat",
     pattern: /\b(not breathing|stopped breathing|unconscious|unresponsive|blue lips|choking|cardiac arrest|no pulse)\b/i,
@@ -42,6 +37,7 @@ const RED_FLAG_RULES = [
     id: "acute_coronary_respiratory_stroke",
     esiLevel: 2,
     holdingCostPerHr: 520,
+    convexityP: 2.0,
     expectedServiceHrs: 0.65,
     label: "Acute Chest Pain / Severe Dyspnea / Stroke Warning Signs",
     pattern: /\b(chest pain|crushing chest|chest tightness|arm numbness|face drooping|slurred speech|stroke|heart attack|shortness of breath|can't breathe|cannot breathe|unable to breathe|struggling to breathe|trouble breathing)\b/i,
@@ -51,6 +47,7 @@ const RED_FLAG_RULES = [
     id: "severe_trauma_or_anaphylaxis",
     esiLevel: 2,
     holdingCostPerHr: 460,
+    convexityP: 2.0,
     expectedServiceHrs: 0.6,
     label: "Uncontrolled Bleeding / Severe Trauma / Anaphylaxis / Seizure",
     pattern: /\b(heavy bleeding|won't stop bleeding|anaphylaxis|throat swelling|allergic reaction|head injury|seizure|suicidal)\b/i,
@@ -63,6 +60,7 @@ const MODERATE_RULES = [
     id: "fever_or_acute_moderate",
     esiLevel: 3,
     holdingCostPerHr: 160,
+    convexityP: 1.8,
     expectedServiceHrs: 0.4,
     label: "High Fever / Persistent Vomiting / Acute Abdominal Pain / Suspected Fracture",
     pattern: /\b(high fever|fever\s+(?:of\s+)?(?:10[1-6]|39(?:\.\d)?|4[0-2](?:\.\d)?)|(?:10[2-6])\s*°?\s*f\b|(?:39(?:\.\d)?|4[0-2](?:\.\d)?)\s*°?\s*c\b|abdominal pain|broken bone|fracture|persistent vomiting|vomiting|dehydrated|asthma|wheezing|migraine)\b/i,
@@ -75,6 +73,7 @@ const LOW_ACUITY_RULES = [
     id: "minor_symptoms_or_refill",
     esiLevel: 4,
     holdingCostPerHr: 45,
+    convexityP: 1.2,
     expectedServiceHrs: 0.2,
     label: "Minor Sprain / Rash / Mild Cold / Prescription Refill",
     pattern: /\b(sprain|rash|mild cough|sore throat|refill|prescription|earache|minor cut|flu shot)\b/i,
@@ -82,19 +81,18 @@ const LOW_ACUITY_RULES = [
   },
 ];
 
-/**
- * Deterministic ESI-Inspired Intake Classifier.
- * Evaluates each utterance after negation stripping, tracks the LATEST reported pain score
- * (never stuck on an earlier lower score), and starts in UNASSESSED rather than green ESI-5.
- */
+const NURSE_REQUEST_RE = /\b(transfer me|connect me|speak to a nurse|talk to a nurse|live nurse|human nurse|yes.*nurse|yes.*connect|yes.*transfer)\b/i;
+const AFFIRMATIVE_RE = /\b(yes|yeah|yep|please|sure|okay|ok|hold.*spot)\b/i;
+
 export function classifyEsiTriage(transcriptHistory) {
   const turns = Array.isArray(transcriptHistory) ? transcriptHistory : [String(transcriptHistory || "")];
   const cleanedTurns = turns.map((t) => stripNegatedClauses(t));
   const cleanedFull = cleanedTurns.join(" . ");
 
   const matchedFlags = [];
-  let esiLevel = null; // UNASSESSED until clinical evidence is present
+  let esiLevel = null;
   let holdingCostPerHr = 20;
+  let convexityP = 1.2;
   let expectedServiceHrs = 0.25;
   let immediateAction = "COLLECT_CHIEF_COMPLAINT";
 
@@ -103,6 +101,7 @@ export function classifyEsiTriage(transcriptHistory) {
     if (esiLevel === null || rule.esiLevel < esiLevel) {
       esiLevel = rule.esiLevel;
       holdingCostPerHr = rule.holdingCostPerHr;
+      convexityP = rule.convexityP;
       expectedServiceHrs = rule.expectedServiceHrs;
       immediateAction = rule.immediateAction;
     }
@@ -122,12 +121,12 @@ export function classifyEsiTriage(transcriptHistory) {
     }
   }
 
-  // Track ALL reported pain scores and use the LATEST reported score (and escalate if >= 8)
   const painMatches = [...cleanedFull.matchAll(/\b(10|[0-9])\s*(?:out of|\/)\s*10\b/gi)];
   const painScore = painMatches.length > 0 ? Number(painMatches[painMatches.length - 1][1]) : null;
   if (painScore !== null && painScore >= 8 && (esiLevel === null || esiLevel > 2)) {
     esiLevel = 2;
     holdingCostPerHr = Math.max(holdingCostPerHr, 380);
+    convexityP = 2.0;
     expectedServiceHrs = 0.55;
     immediateAction = "PRIORITY_ER_QUEUE";
     matchedFlags.push({ id: "severe_pain_8_plus", label: `Severe Pain Reported (${painScore}/10)`, esiLevel: 2 });
@@ -140,6 +139,7 @@ export function classifyEsiTriage(transcriptHistory) {
     status: esiLevel === null ? "UNASSESSED" : `ESI_${esiLevel}`,
     esiLevel,
     holdingCostPerHr,
+    convexityP,
     expectedServiceHrs,
     serviceRateMu,
     cMuScore,
@@ -151,68 +151,18 @@ export function classifyEsiTriage(transcriptHistory) {
 }
 
 /**
- * Hard-constraint clinical tier allocation:
- * ESI 1-2 -> ONLY ESI_1_2 bays (if full, enter ER_OVERFLOW_PRIORITY_QUEUE; NEVER downgrade to Telehealth!).
- * ESI 3   -> ESI_3 bays (or ER overflow if urgent bays full).
- * ESI 4-5 -> ESI_4_5 bays.
+ * Legacy-compatible single-call helper wrapping ClinicalBayScheduler for stateless tests.
  */
-export function allocateClinicalBay(triageResult, bays = CLINICAL_BAYS, callSid = null) {
-  if (triageResult.esiLevel === null) {
-    return {
-      assignedBay: null,
-      overflowQueued: false,
-      cMuPriorityIndex: triageResult.cMuScore,
-      estimatedWaitMins: null,
-      clinicalNote: "Intake in progress — awaiting primary symptom before bay allocation.",
-    };
+export function allocateClinicalBay(triageResult, bays = CLINICAL_BAYS, callSid = "ANON") {
+  const sched = new ClinicalBayScheduler(bays);
+  const res = sched.allocateOrQueue(callSid || "ANON", triageResult);
+  // Sync bay occupancy back if caller passed an array
+  for (let i = 0; i < bays.length; i += 1) {
+    bays[i].occupiedBy = sched.bays[i].occupiedBy;
   }
-
-  const requiredTier =
-    triageResult.esiLevel <= 2
-      ? "ESI_1_2"
-      : triageResult.esiLevel === 3
-        ? "ESI_3"
-        : "ESI_4_5";
-
-  const eligibleFree = bays.filter((b) => !b.occupiedBy && b.tier === requiredTier);
-
-  if (eligibleFree.length === 0) {
-    // Hard safety constraint: NEVER downgrade ESI-1/2 to Urgent Care or Telehealth!
-    return {
-      assignedBay: null,
-      overflowQueued: true,
-      overflowTier: requiredTier,
-      cMuPriorityIndex: triageResult.cMuScore,
-      estimatedWaitMins: triageResult.esiLevel <= 2 ? 4 : 18,
-      clinicalNote:
-        triageResult.esiLevel <= 2
-          ? "All ER bays occupied — placed at HEAD of ER Priority Overflow Queue (never downgraded to Telehealth); nurse handoff alerted."
-          : `All ${requiredTier} bays occupied — queued by Smith c*mu priority index (${triageResult.cMuScore}).`,
-    };
-  }
-
-  // Among eligible free bays in the same clinical tier, pick highest service rate
-  eligibleFree.sort((a, b) => b.serviceRatePerHr - a.serviceRatePerHr);
-  const chosen = eligibleFree[0];
-  if (callSid) {
-    chosen.occupiedBy = callSid;
-  }
-
-  return {
-    assignedBay: { id: chosen.id, name: chosen.name, tier: chosen.tier, serviceRatePerHr: chosen.serviceRatePerHr },
-    overflowQueued: false,
-    cMuPriorityIndex: triageResult.cMuScore,
-    estimatedWaitMins: triageResult.esiLevel <= 2 ? 2 : triageResult.esiLevel === 3 ? 8 : 12,
-    clinicalNote: `Allocated ${chosen.name} within strict ${requiredTier} clinical tier.`,
-  };
+  return res;
 }
 
-/**
- * Classical Smith (1956) c*mu Rule vs FIFO Comparison for competing waiting patients:
- * Given N competing callers with (holdingCost c_i $/hr, serviceTime 1/mu_i hrs) on 1 shared
- * bottleneck server, c*mu orders by descending c_i * mu_i to strictly minimize total
- * weighted holding cost sum_i c_i * W_i.
- */
 export function compareFifoVsCMu(waitingPatients) {
   const evalOrder = (list) => {
     let elapsedHrs = 0;
@@ -253,18 +203,23 @@ export function compareFifoVsCMu(waitingPatients) {
 }
 
 /**
- * Natural, jargon-free voice-first spoken response (strictly <= 35 words, one clear question per turn).
- * Never falsely claims 911 was dispatched without real ConversationRelay handoff!
+ * Natural, jargon-free voice-first spoken response driven by an explicit dialogue state machine
+ * and connected to the live stateful ClinicalBayScheduler (passes real session.callSid!).
  */
-export function buildDeterministicVoiceReply(session, userUtterance, bays = CLINICAL_BAYS) {
+export function buildDeterministicVoiceReply(session, userUtterance, scheduler) {
   session.transcripts.push(userUtterance);
   const triage = classifyEsiTriage(session.transcripts);
-  const dispatch = allocateClinicalBay(triage, bays, null);
+  const dispatch =
+    scheduler instanceof ClinicalBayScheduler
+      ? scheduler.allocateOrQueue(session.callSid, triage)
+      : allocateClinicalBay(triage, scheduler || CLINICAL_BAYS, session.callSid);
+
   session.triage = triage;
   session.dispatch = dispatch;
 
+  // 1. Immediate ESI-1 emergency handoff
   if (triage.esiLevel === 1) {
-    session.stage = "HANDOFF_EMERGENCY";
+    session.stage = "HANDOFF_REQUESTED";
     return {
       text: "This sounds like an immediate emergency. Please call 911 if we disconnect—I am transferring your call to our live emergency nurse line right now.",
       triage,
@@ -273,10 +228,37 @@ export function buildDeterministicVoiceReply(session, userUtterance, bays = CLIN
     };
   }
 
-  if (triage.esiLevel === 2) {
-    session.stage = "HIGH_PRIORITY_INTAKE";
+  // 2. Spoken live-nurse transfer request (explicitly during transfer confirmation or anytime)
+  if (
+    NURSE_REQUEST_RE.test(userUtterance) ||
+    (session.stage === "AWAITING_TRANSFER_CONFIRMATION" && AFFIRMATIVE_RE.test(userUtterance))
+  ) {
+    session.stage = "HANDOFF_REQUESTED";
     return {
-      text: "Those symptoms need urgent emergency evaluation. I have placed you at top priority for our emergency team. Are you able to reach the emergency department safely, or should I connect you to a live nurse now?",
+      text: "Understood. I am transferring you directly to our on-call triage nurse right now with your intake summary.",
+      triage,
+      dispatch,
+      handoffAction: "LIVE_NURSE_TRANSFER",
+    };
+  }
+
+  // 3. Callback consent confirmation in ESI-4
+  if (session.stage === "AWAITING_CALLBACK_CONSENT" && AFFIRMATIVE_RE.test(userUtterance)) {
+    session.stage = "QUEUED";
+    return {
+      text: "Your telehealth callback spot is confirmed. A nurse will call you back shortly, or press 0 anytime if your symptoms worsen.",
+      triage,
+      dispatch,
+      handoffAction: null,
+    };
+  }
+
+  if (triage.esiLevel === 2) {
+    session.stage = "AWAITING_TRANSFER_CONFIRMATION";
+    return {
+      text: dispatch.overflowQueued
+        ? "Those symptoms need urgent emergency evaluation. All emergency bays are currently full, so I placed you at top priority in our emergency queue. Should I connect you to a live nurse now?"
+        : "Those symptoms need urgent emergency evaluation. I have reserved a priority emergency slot for you. Are you able to reach the emergency department safely, or should I connect you to a live nurse now?",
       triage,
       dispatch,
       handoffAction: null,
@@ -284,7 +266,16 @@ export function buildDeterministicVoiceReply(session, userUtterance, bays = CLIN
   }
 
   if (triage.esiLevel === 3) {
-    session.stage = "URGENT_CARE_INTAKE";
+    if (triage.painScore !== null) {
+      session.stage = "QUEUED";
+      return {
+        text: `Thank you, I logged your pain at ${triage.painScore} out of 10 and held your urgent care priority spot. Press 0 if you need a nurse immediately.`,
+        triage,
+        dispatch,
+        handoffAction: null,
+      };
+    }
+    session.stage = "AWAITING_PAIN_SCORE";
     return {
       text: "Thank you for sharing that. I have prioritized you for urgent care assessment. On a scale from 0 to 10, what is your pain level right now?",
       triage,
@@ -294,7 +285,7 @@ export function buildDeterministicVoiceReply(session, userUtterance, bays = CLIN
   }
 
   if (triage.esiLevel === 4) {
-    session.stage = "TELEHEALTH_INTAKE";
+    session.stage = "AWAITING_CALLBACK_CONSENT";
     return {
       text: "That sounds appropriate for a telehealth nurse callback with no emergency warning signs so far. Would you like me to hold a callback spot for you?",
       triage,
@@ -303,7 +294,7 @@ export function buildDeterministicVoiceReply(session, userUtterance, bays = CLIN
     };
   }
 
-  session.stage = "COLLECTING_SYMPTOMS";
+  session.stage = "COLLECTING_COMPLAINT";
   return {
     text: "I hear you. What is your main symptom right now, and are you having any chest pain or trouble breathing?",
     triage,

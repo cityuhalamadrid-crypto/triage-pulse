@@ -1,12 +1,11 @@
-// TriagePulse Real-Time Twilio ConversationRelay Server + Live Web Telemetry Console (v2 — Codex Audited).
-// Key hardening:
-//   - Buffers partial ConversationRelay `prompt` chunks until `last !== false`
-//   - TwiML includes `reportInputDuringAgentSpeech="any"` and `<Connect action="/handoff">`
-//   - Real ConversationRelay `{ type: "end", handoffData }` -> POST /handoff -> `<Dial>` nurse transfer
-//   - ESI-1 and ESI-2 strictly bypass unconstrained LLM generation
-//   - Zero session leaks (cleans up placeholder & call sessions on close)
-//   - Protected /api/outbound-call (requires OUTBOUND_API_KEY) + masked caller IDs on /telemetry
-//   - POST /api/surge-demo for live 3-caller FIFO vs Smith c*mu queue optimization proof
+// TriagePulse Real-Time Twilio ConversationRelay Server + Live Telemetry Console (v3 — Codex R2 Hardened).
+// Key v3 upgrades:
+//   - Stateful ClinicalBayScheduler with single-owner bay reservations, escalation release, and Van Mieghem (1995) Gc*mu promotion
+//   - Single terminal transition helper `terminateCall()` shared by ESI-1, spoken nurse transfer, and DTMF 0 (zero post-`end` tokens)
+//   - WebSocket `/ws` upgrade validates `X-Twilio-Signature` when `TWILIO_AUTH_TOKEN` is configured
+//   - Strictly isolated Simulator (`simSessions` + `simScheduler`) vs Live Phone (`liveSessions` + `liveScheduler`)
+//   - Clean interim/partial prompt buffering (overwrites cumulative interim, commits final once)
+//   - Socket ownership check on disconnect (prevents reconnect race)
 
 import http from "node:http";
 import fs from "node:fs";
@@ -16,8 +15,8 @@ import { LiteWebSocketServer as WebSocketServer } from "./ws-lite.js";
 
 import {
   buildDeterministicVoiceReply,
-  compareFifoVsCMu,
-  createInitialBays,
+  ClinicalBayScheduler,
+  simulateVanMieghemSurge,
 } from "./triage-engine.js";
 import { verifyTwilioSignature } from "./twilio-security.js";
 
@@ -46,15 +45,15 @@ function maskPhone(raw) {
   return `***${s.slice(-4)}`;
 }
 
-async function streamLlmOrDeterministic(session, userPrompt, bays, onToken, signal) {
-  const det = buildDeterministicVoiceReply(session, userPrompt, bays);
+async function streamLlmOrDeterministic(session, userPrompt, scheduler, onToken, signal) {
+  const det = buildDeterministicVoiceReply(session, userPrompt, scheduler);
   const apiKey = process.env.OPENAI_API_KEY || "";
 
-  // Hard safety invariant: ESI-1 AND ESI-2 NEVER use unconstrained LLM generation!
-  if (!apiKey || det.triage.esiLevel === 1 || det.triage.esiLevel === 2) {
+  // Hard safety invariant: ESI-1, ESI-2, and handoffs NEVER use unconstrained LLM generation!
+  if (!apiKey || det.triage.esiLevel === 1 || det.triage.esiLevel === 2 || det.handoffAction) {
     const words = det.text.split(" ");
     for (let i = 0; i < words.length; i += 1) {
-      if (signal?.aborted) return { aborted: true, ...det };
+      if (signal?.aborted || session.isTerminal) return { aborted: true, ...det };
       onToken(words[i] + (i < words.length - 1 ? " " : ""), i === words.length - 1);
     }
     return { aborted: false, ...det };
@@ -95,7 +94,7 @@ async function streamLlmOrDeterministic(session, userPrompt, bays, onToken, sign
     let full = "";
 
     while (true) {
-      if (signal?.aborted) {
+      if (signal?.aborted || session.isTerminal) {
         reader.cancel().catch(() => {});
         return { aborted: true, ...det };
       }
@@ -108,13 +107,13 @@ async function streamLlmOrDeterministic(session, userPrompt, bays, onToken, sign
         if (!line.startsWith("data: ")) continue;
         const raw = line.slice(6).trim();
         if (raw === "[DONE]") {
-          onToken("", true);
+          if (!signal?.aborted && !session.isTerminal) onToken("", true);
           return { aborted: false, ...det, text: full || det.text };
         }
         try {
           const parsed = JSON.parse(raw);
           const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) {
+          if (delta && !signal?.aborted && !session.isTerminal) {
             full += delta;
             onToken(delta, false);
           }
@@ -123,10 +122,10 @@ async function streamLlmOrDeterministic(session, userPrompt, bays, onToken, sign
         }
       }
     }
-    onToken("", true);
+    if (!signal?.aborted && !session.isTerminal) onToken("", true);
     return { aborted: false, ...det, text: full || det.text };
   } catch (err) {
-    if (signal?.aborted || err?.name === "AbortError") {
+    if (signal?.aborted || session.isTerminal || err?.name === "AbortError") {
       return { aborted: true, ...det };
     }
     onToken(det.text, true);
@@ -135,9 +134,12 @@ async function streamLlmOrDeterministic(session, userPrompt, bays, onToken, sign
 }
 
 export function createTriagePulseServer() {
-  const sessions = new Map();
+  // Strict separation: live phone sessions/bays vs browser simulator sessions/bays
+  const liveSessions = new Map();
+  const simSessions = new Map();
+  const liveScheduler = new ClinicalBayScheduler();
+  const simScheduler = new ClinicalBayScheduler();
   const telemetryClients = new Set();
-  const bays = createInitialBays();
 
   function broadcastTelemetry(event) {
     const payload = JSON.stringify({ ...event, ts: new Date().toISOString() });
@@ -148,28 +150,59 @@ export function createTriagePulseServer() {
     }
   }
 
-  function createSession(callSid, from = "Caller") {
+  function createSession(store, callSid, from = "Caller", socket = null) {
     const session = {
       callSid,
       from: maskPhone(from),
-      stage: "CONNECTED",
+      socket,
+      stage: "COLLECTING_COMPLAINT",
+      isTerminal: false,
       transcripts: [],
-      promptBuffer: "",
+      promptFragments: [],
+      lastPartialPrompt: "",
       triage: { status: "UNASSESSED", esiLevel: null, holdingCostPerHr: 20, matchedFlags: [] },
       dispatch: null,
       interruptCount: 0,
       lastTtftMs: 0,
       abortController: null,
     };
-    sessions.set(callSid, session);
+    store.set(callSid, session);
     return session;
   }
 
-  function validateTwilioWebhook(req, rawBody) {
+  /**
+   * Single terminal transition helper shared by ESI-1, spoken nurse transfer, and DTMF 0.
+   * Guarantees: active stream aborted immediately, zero post-`end` tokens, at most one `end` frame.
+   */
+  function terminateCall(ws, session, reason, spokenText, handoffPayload) {
+    if (!session || session.isTerminal) return false;
+    session.isTerminal = true;
+    session.stage = "HANDOFF_REQUESTED";
+
+    if (session.abortController) {
+      session.abortController.abort();
+      session.abortController = null;
+    }
+
+    if (ws && ws.readyState === 1) {
+      if (spokenText) {
+        ws.send(JSON.stringify({ type: "text", token: spokenText, last: true }));
+      }
+      ws.send(
+        JSON.stringify({
+          type: "end",
+          handoffData: JSON.stringify({ reason, callSid: session.callSid, ...handoffPayload }),
+        }),
+      );
+    }
+    return true;
+  }
+
+  function validateTwilioWebhook(req, rawBody = "", protoOverride = null) {
     if (!process.env.TWILIO_AUTH_TOKEN) return true;
-    const params = Object.fromEntries(new URLSearchParams(rawBody));
+    const params = rawBody ? Object.fromEntries(new URLSearchParams(rawBody)) : {};
     const sig = req.headers["x-twilio-signature"];
-    const proto = req.headers["x-forwarded-proto"] || "https";
+    const proto = protoOverride || req.headers["x-forwarded-proto"] || "https";
     const fullUrl = `${proto}://${process.env.PUBLIC_HOST || req.headers.host}${req.url}`;
     return verifyTwilioSignature(process.env.TWILIO_AUTH_TOKEN, fullUrl, params, sig);
   }
@@ -182,15 +215,22 @@ export function createTriagePulseServer() {
       res.end(
         JSON.stringify({
           status: "ok",
-          service: "TriagePulse ConversationRelay v2",
-          activeCalls: sessions.size,
-          bays: bays.length,
+          service: "TriagePulse ConversationRelay v3",
+          activeCalls: liveSessions.size,
+          activeSimSessions: simSessions.size,
+          liveBays: liveScheduler.getSnapshot(),
         }),
       );
       return;
     }
 
-    // Twilio Voice Webhook -> ConversationRelay TwiML (POST only when TWILIO_AUTH_TOKEN is set)
+    if (req.method === "GET" && url.pathname === "/api/bays") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, simBays: simScheduler.getSnapshot() }));
+      return;
+    }
+
+    // Twilio Voice Webhook -> ConversationRelay TwiML
     if (url.pathname === "/twiml" && (req.method === "POST" || (req.method === "GET" && !process.env.TWILIO_AUTH_TOKEN))) {
       let rawBody = "";
       if (req.method === "POST") {
@@ -238,13 +278,13 @@ export function createTriagePulseServer() {
       return;
     }
 
-    // Isolated Browser Simulator (forced SIM- prefix so it can never collide with live CA... calls)
+    // Isolated Browser Simulator (uses simSessions + simScheduler only)
     if (req.method === "POST" && url.pathname === "/api/simulate") {
       let body = "";
       for await (const chunk of req) body += chunk;
       try {
         const parsed = JSON.parse(body || "{}");
-        const rawId = String(parsed.callSid || "001").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24);
+        const rawId = String(parsed.callSid || "CALL-001").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24);
         const callSid = rawId.startsWith("SIM-") ? rawId : `SIM-${rawId}`;
         const utterance = String(parsed.utterance || "").trim();
         if (!utterance) {
@@ -252,11 +292,12 @@ export function createTriagePulseServer() {
           res.end(JSON.stringify({ ok: false, error: "utterance is required" }));
           return;
         }
-        const session = sessions.get(callSid) || createSession(callSid, "Web Simulator");
+        const session = simSessions.get(callSid) || createSession(simSessions, callSid, "Web Simulator");
         const t0 = performance.now();
-        const reply = buildDeterministicVoiceReply(session, utterance, bays);
+        const reply = buildDeterministicVoiceReply(session, utterance, simScheduler);
         const ttftMs = Math.max(1, Math.round(performance.now() - t0));
         session.lastTtftMs = ttftMs;
+        const baysSnapshot = simScheduler.getSnapshot();
 
         broadcastTelemetry({
           type: "turn",
@@ -269,10 +310,11 @@ export function createTriagePulseServer() {
           dispatch: reply.dispatch,
           stage: session.stage,
           interruptCount: session.interruptCount,
+          baysSnapshot,
         });
 
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, callSid, ttftMs, stage: session.stage, ...reply }));
+        res.end(JSON.stringify({ ok: true, callSid, ttftMs, stage: session.stage, baysSnapshot, ...reply }));
       } catch (err) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: err?.message || "Invalid JSON" }));
@@ -281,27 +323,40 @@ export function createTriagePulseServer() {
     }
 
     if (req.method === "POST" && url.pathname === "/api/reset-sim") {
-      sessions.delete("SIM-001");
-      broadcastTelemetry({ type: "reset", callSid: "SIM-001" });
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      let targetSid = null;
+      try {
+        const parsed = body ? JSON.parse(body) : {};
+        if (parsed.callSid) targetSid = String(parsed.callSid);
+      } catch {
+        // ignore empty body
+      }
+      if (targetSid) {
+        simSessions.delete(targetSid);
+        simScheduler.releaseCall(targetSid);
+      } else {
+        for (const sid of [...simSessions.keys()]) {
+          simSessions.delete(sid);
+          simScheduler.releaseCall(sid);
+        }
+      }
+      const baysSnapshot = simScheduler.getSnapshot();
+      broadcastTelemetry({ type: "reset", callSid: targetSid || "ALL_SIM", baysSnapshot });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
+      res.end(JSON.stringify({ ok: true, baysSnapshot }));
       return;
     }
 
-    // Live 3-Caller Surge Queue Proof: FIFO vs Smith c*mu weighted waiting cost
+    // Live 4-Caller Heavy-Traffic Surge Proof: FIFO vs Static Smith c*mu vs Van Mieghem (1995) Gc*mu
     if (req.method === "POST" && url.pathname === "/api/surge-demo") {
-      const surgeCallers = [
-        { id: "CALL-A", label: "Mild Rash / Refill (Arrived 1st)", esiLevel: 4, holdingCostPerHr: 45, expectedServiceHrs: 0.2 },
-        { id: "CALL-B", label: "High Fever 103F + Vomiting (Arrived 2nd)", esiLevel: 3, holdingCostPerHr: 160, expectedServiceHrs: 0.4 },
-        { id: "CALL-C", label: "Crushing Chest Pain + Dyspnea (Arrived 3rd)", esiLevel: 2, holdingCostPerHr: 520, expectedServiceHrs: 0.65 },
-      ];
-      const comparison = compareFifoVsCMu(surgeCallers);
+      const comparison = simulateVanMieghemSurge();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, ...comparison }));
       return;
     }
 
-    // Protected Judge Outbound Call Trigger (requires OUTBOUND_API_KEY to prevent toll fraud)
+    // Protected Judge Outbound Call Trigger (requires OUTBOUND_API_KEY)
     if (req.method === "POST" && url.pathname === "/api/outbound-call") {
       const requiredKey = process.env.OUTBOUND_API_KEY;
       if (!requiredKey || req.headers["x-outbound-api-key"] !== requiredKey) {
@@ -364,8 +419,22 @@ export function createTriagePulseServer() {
   server.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     if (url.pathname === "/ws") {
+      // Validate X-Twilio-Signature on WebSocket upgrade when TWILIO_AUTH_TOKEN is configured
+      const wsProto = (req.headers["x-forwarded-proto"] === "https" || process.env.PUBLIC_HOST) ? "wss" : "ws";
+      if (!validateTwilioWebhook(req, "", wsProto)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid Twilio signature");
+        socket.destroy();
+        return;
+      }
       wssRelay.handleUpgrade(req, socket, head, (ws) => wssRelay.emit("connection", ws, req));
     } else if (url.pathname === "/telemetry") {
+      // Optional TELEMETRY_API_KEY gate for live clinical deployments
+      const telKey = process.env.TELEMETRY_API_KEY;
+      if (telKey && url.searchParams.get("token") !== telKey) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUnauthorized telemetry client");
+        socket.destroy();
+        return;
+      }
       wssTelemetry.handleUpgrade(req, socket, head, (ws) => wssTelemetry.emit("connection", ws, req));
     } else {
       socket.destroy();
@@ -374,7 +443,13 @@ export function createTriagePulseServer() {
 
   wssTelemetry.on("connection", (ws) => {
     telemetryClients.add(ws);
-    ws.send(JSON.stringify({ type: "connected", bays: bays.length, activeCalls: sessions.size }));
+    ws.send(
+      JSON.stringify({
+        type: "connected",
+        baysSnapshot: simScheduler.getSnapshot(),
+        activeCalls: liveSessions.size,
+      }),
+    );
     ws.on("close", () => telemetryClients.delete(ws));
   });
 
@@ -384,10 +459,14 @@ export function createTriagePulseServer() {
 
     const ensureSession = (callSid, from) => {
       if (activeCallSid && activeCallSid !== callSid) {
-        sessions.delete(activeCallSid);
+        const prev = liveSessions.get(activeCallSid);
+        if (prev?.socket === ws) {
+          liveSessions.delete(activeCallSid);
+          liveScheduler.releaseCall(activeCallSid);
+        }
       }
       activeCallSid = callSid;
-      session = createSession(callSid, from);
+      session = createSession(liveSessions, callSid, from, ws);
       return session;
     };
 
@@ -401,7 +480,12 @@ export function createTriagePulseServer() {
 
       if (msg.type === "setup") {
         ensureSession(msg.callSid || `CR-${Date.now()}`, msg.from || "Twilio Caller");
-        broadcastTelemetry({ type: "call_setup", callSid: activeCallSid, from: session.from });
+        broadcastTelemetry({
+          type: "call_setup",
+          source: "phone",
+          callSid: activeCallSid,
+          from: session.from,
+        });
         return;
       }
 
@@ -409,15 +493,20 @@ export function createTriagePulseServer() {
         ensureSession(`CR-${Date.now()}`, "Twilio Caller");
       }
 
+      // Ignore any further events once session has reached terminal handoff
+      if (session.isTerminal) return;
+
       if (msg.type === "interrupt") {
         session.interruptCount += 1;
-        session.promptBuffer = "";
+        session.promptFragments = [];
+        session.lastPartialPrompt = "";
         if (session.abortController) {
           session.abortController.abort();
           session.abortController = null;
         }
         broadcastTelemetry({
           type: "barge_in_interrupt",
+          source: "phone",
           callSid: activeCallSid,
           interruptCount: session.interruptCount,
         });
@@ -426,29 +515,51 @@ export function createTriagePulseServer() {
 
       if (msg.type === "dtmf") {
         if (msg.digit === "0") {
-          ws.send(JSON.stringify({ type: "text", token: "Transferring you to an on-call nurse now.", last: true }));
-          ws.send(
-            JSON.stringify({
-              type: "end",
-              handoffData: JSON.stringify({ reason: "DTMF_0_NURSE_REQUEST", callSid: activeCallSid }),
-            }),
+          terminateCall(
+            ws,
+            session,
+            "DTMF_0_NURSE_REQUEST",
+            "Transferring you to an on-call nurse now.",
+            { esiLevel: session.triage?.esiLevel ?? null },
           );
-          broadcastTelemetry({ type: "dtmf_escalate", callSid: activeCallSid, digit: msg.digit });
+          broadcastTelemetry({
+            type: "dtmf_escalate",
+            source: "phone",
+            callSid: activeCallSid,
+            digit: msg.digit,
+            stage: session.stage,
+          });
         }
         return;
       }
 
       if (msg.type === "prompt") {
         const piece = String(msg.voicePrompt || "").trim();
-        if (piece) {
-          session.promptBuffer = session.promptBuffer ? `${session.promptBuffer} ${piece}` : piece;
-        }
-        // Wait for final prompt chunk (ConversationRelay sends last: false on partial utterances)
         if (msg.last === false) {
+          // Handle both cumulative interim updates (overwrite) and incremental fragments
+          if (piece) {
+            if (session.lastPartialPrompt && piece.toLowerCase().startsWith(session.lastPartialPrompt.toLowerCase())) {
+              session.lastPartialPrompt = piece;
+            } else if (session.lastPartialPrompt) {
+              session.lastPartialPrompt = `${session.lastPartialPrompt} ${piece}`;
+            } else {
+              session.lastPartialPrompt = piece;
+            }
+          }
           return;
         }
-        const userText = session.promptBuffer.trim();
-        session.promptBuffer = "";
+
+        // Final prompt chunk: combine cleanly without duplicating cumulative prefix
+        let userText = "";
+        if (piece && session.lastPartialPrompt) {
+          userText = piece.toLowerCase().startsWith(session.lastPartialPrompt.toLowerCase())
+            ? piece
+            : `${session.lastPartialPrompt} ${piece}`;
+        } else {
+          userText = piece || session.lastPartialPrompt;
+        }
+        session.lastPartialPrompt = "";
+        userText = userText.trim();
         if (!userText) return;
 
         if (session.abortController) session.abortController.abort();
@@ -462,9 +573,9 @@ export function createTriagePulseServer() {
         const result = await streamLlmOrDeterministic(
           session,
           userText,
-          bays,
+          liveScheduler,
           (token, last) => {
-            if (ac.signal.aborted || ws.readyState !== 1) return;
+            if (ac.signal.aborted || session.isTerminal || ws.readyState !== 1) return;
             if (!firstTokenLogged) {
               firstTokenLogged = true;
               session.lastTtftMs = Math.max(1, Math.round(performance.now() - t0));
@@ -475,25 +586,22 @@ export function createTriagePulseServer() {
           ac.signal,
         );
 
-        if (!result.aborted) {
-          if (result.handoffAction && ws.readyState === 1) {
-            // Real ConversationRelay closed-loop handoff to <Connect action="/handoff">
-            ws.send(
-              JSON.stringify({
-                type: "end",
-                handoffData: JSON.stringify({
-                  action: result.handoffAction,
-                  esiLevel: result.triage.esiLevel,
-                  flags: result.triage.matchedFlags.map((f) => f.id),
-                }),
-              }),
-            );
+        if (!result.aborted && !session.isTerminal) {
+          if (result.handoffAction) {
+            // Single terminal transition: spoken text already streamed, send single `end` frame
+            terminateCall(ws, session, result.handoffAction, null, {
+              action: result.handoffAction,
+              esiLevel: result.triage.esiLevel,
+              flags: result.triage.matchedFlags.map((f) => f.id),
+            });
           }
+          // Mask clinical transcript in public telemetry if TELEMETRY_API_KEY is not enforcing auth
+          const safeUtterance = process.env.TELEMETRY_API_KEY ? userText : "[LIVE CALLER AUDIO - REDACTED]";
           broadcastTelemetry({
             type: "turn",
             source: "phone",
             callSid: activeCallSid,
-            callerUtterance: userText,
+            callerUtterance: safeUtterance,
             agentReply: assembled || result.text,
             ttftMs: session.lastTtftMs,
             triage: result.triage,
@@ -508,8 +616,13 @@ export function createTriagePulseServer() {
     ws.on("close", () => {
       if (session?.abortController) session.abortController.abort();
       if (activeCallSid) {
-        sessions.delete(activeCallSid);
-        broadcastTelemetry({ type: "call_ended", callSid: activeCallSid });
+        const current = liveSessions.get(activeCallSid);
+        if (current && current.socket === ws) {
+          current.stage = "CLOSED";
+          liveSessions.delete(activeCallSid);
+          liveScheduler.releaseCall(activeCallSid);
+          broadcastTelemetry({ type: "call_ended", source: "phone", callSid: activeCallSid });
+        }
       }
     });
   });
@@ -521,6 +634,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.PORT || 3000);
   const server = createTriagePulseServer();
   server.listen(port, () => {
-    console.log(`TriagePulse ConversationRelay v2 listening on http://127.0.0.1:${port}`);
+    console.log(`TriagePulse ConversationRelay v3 listening on http://127.0.0.1:${port}`);
   });
 }

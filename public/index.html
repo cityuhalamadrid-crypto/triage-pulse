@@ -14,7 +14,7 @@
         <div class="badge-mark">TP</div>
         <div>
           <h1>TriagePulse</h1>
-          <p class="sub">Twilio ConversationRelay Voice AI · Deterministic ESI v5 + Smith cμ-Rule Priority Queue</p>
+          <p class="sub">Twilio ConversationRelay Voice AI · Deterministic ESI Intake + Van Mieghem (1995) Generalized Gcμ Queue</p>
         </div>
       </div>
       <div class="pills">
@@ -53,7 +53,7 @@
 
       <div class="panel">
         <div class="panel-head">
-          <h2>2. Real-Time ESI-Inspired Intake &amp; Smith cμ Queue</h2>
+          <h2>2. Real-Time ESI Intake &amp; Van Mieghem Gcμ Queue</h2>
           <span id="esi-badge" class="esi-badge esi-unassessed">UNASSESSED</span>
         </div>
 
@@ -79,9 +79,12 @@
         <h3>Matched Deterministic Clinical Red Flags</h3>
         <div id="flags-box" class="flags-box">No red-flag symptoms detected yet.</div>
 
-        <h3>3-Caller Surge Queue Proof (FIFO vs. Smith cμ-Rule)</h3>
-        <button id="btn-surge-demo" class="btn-secondary" type="button">Run 3-Caller FIFO vs. cμ Surge</button>
-        <div id="surge-box" class="flags-box" style="margin-top:8px">Click to compare total weighted waiting cost across 3 competing callers.</div>
+        <h3>Live Stateful Clinical Bay Occupancy</h3>
+        <div id="bays-box" class="flags-box">All 5 clinical bays open (0 occupied, 0 queued).</div>
+
+        <h3>4-Caller Surge Proof: FIFO vs. Static Smith cμ vs. Van Mieghem (1995) Gcμ</h3>
+        <button id="btn-surge-demo" class="btn-secondary" type="button">Run Van Mieghem Gcμ Priority Crossover Proof</button>
+        <div id="surge-box" class="flags-box" style="margin-top:8px">Click to compare convex clinical harm C(w)=a·w^p and observe the dynamic Gcμ priority crossover minute.</div>
 
         <h3>Twilio ConversationRelay TwiML Endpoint</h3>
         <pre class="code-box">POST /twiml  -&gt; &lt;Connect action="/handoff"&gt;&lt;ConversationRelay url="wss://&lt;PUBLIC_HOST&gt;/ws" interruptible="true" reportInputDuringAgentSpeech="any" /&gt;&lt;/Connect&gt;</pre>
