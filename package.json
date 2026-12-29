@@ -1,0 +1,13 @@
+{
+  "name": "triagepulse-twilio-voice-ai",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "TriagePulse: Real-Time Clinical Intake & c*mu Priority-Queue Dispatch Voice AI Agent built on Twilio ConversationRelay.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test \"tests/*.test.mjs\""
+  },
+  "license": "MIT",
+  "dependencies": {}
+}

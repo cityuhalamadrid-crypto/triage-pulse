@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TriagePulse — Real-Time Twilio ConversationRelay Clinical Triage &amp; cμ-Rule Dispatch</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="badge-mark">TP</div>
+        <div>
+          <h1>TriagePulse</h1>
+          <p class="sub">Twilio ConversationRelay Voice AI · Deterministic ESI v5 + Smith cμ-Rule Priority Queue</p>
+        </div>
+      </div>
+      <div class="pills">
+        <span id="ws-status" class="pill">Telemetry WS: Connecting...</span>
+        <span id="ttft-pill" class="pill pill-cyan">TTFT: — ms</span>
+        <span id="barge-pill" class="pill">Barge-Ins: 0</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>1. Live Call &amp; Zero-Credential Judge Simulator</h2>
+          <button id="btn-reset" class="btn-secondary" type="button">Reset Call</button>
+        </div>
+        <p class="sub">Dial the configured Twilio ConversationRelay number OR test live turns below (zero credentials needed). Every utterance runs through the identical deterministic ESI v5 + cμ-Rule engine.</p>
+
+        <div class="preset-row">
+          <button class="btn-chip" data-text="I have a mild sore throat and need a prescription refill.">ESI-4 Refill</button>
+          <button class="btn-chip" data-text="My child has a high fever of 103 and persistent vomiting.">ESI-3 Urgent</button>
+          <button class="btn-chip" data-text="I am having crushing chest pain and shortness of breath.">ESI-2 Red Flag</button>
+          <button class="btn-chip" data-text="He is unresponsive and stopped breathing!">ESI-1 911 Escalation</button>
+        </div>
+
+        <form id="sim-form" class="sim-form">
+          <input id="sim-input" type="text" placeholder="Type what the caller says over the phone..." required />
+          <button type="submit" class="btn-primary">Send Caller Turn</button>
+        </form>
+
+        <div id="transcript-log" class="transcript-log">
+          <div class="msg agent"><strong>TriagePulse:</strong> Hello, this is TriagePulse Clinical Intake. Please tell me your main symptom so I can route you to the fastest safe care.</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>2. Real-Time ESI-Inspired Intake &amp; Smith cμ Queue</h2>
+          <span id="esi-badge" class="esi-badge esi-unassessed">UNASSESSED</span>
+        </div>
+
+        <div class="metric-grid">
+          <div class="metric-card">
+            <span class="m-label">Assigned Clinical Bay</span>
+            <strong id="m-bay">Awaiting Intake</strong>
+          </div>
+          <div class="metric-card">
+            <span class="m-label">c·μ Priority Index</span>
+            <strong id="m-cmu">—</strong>
+          </div>
+          <div class="metric-card">
+            <span class="m-label">Est. Wait Time</span>
+            <strong id="m-wait">— min</strong>
+          </div>
+          <div class="metric-card">
+            <span class="m-label">State Machine Stage</span>
+            <strong id="m-stage">CONNECTED</strong>
+          </div>
+        </div>
+
+        <h3>Matched Deterministic Clinical Red Flags</h3>
+        <div id="flags-box" class="flags-box">No red-flag symptoms detected yet.</div>
+
+        <h3>3-Caller Surge Queue Proof (FIFO vs. Smith cμ-Rule)</h3>
+        <button id="btn-surge-demo" class="btn-secondary" type="button">Run 3-Caller FIFO vs. cμ Surge</button>
+        <div id="surge-box" class="flags-box" style="margin-top:8px">Click to compare total weighted waiting cost across 3 competing callers.</div>
+
+        <h3>Twilio ConversationRelay TwiML Endpoint</h3>
+        <pre class="code-box">POST /twiml  -&gt; &lt;Connect action="/handoff"&gt;&lt;ConversationRelay url="wss://&lt;PUBLIC_HOST&gt;/ws" interruptible="true" reportInputDuringAgentSpeech="any" /&gt;&lt;/Connect&gt;</pre>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
