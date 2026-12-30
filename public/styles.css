@@ -57,3 +57,7 @@ h3 { margin: 16px 0 8px; font-size: 0.8rem; color: var(--muted); text-transform:
 .code-box { background: #080e1a; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 0.76rem; color: #7dd3fc; overflow-x: auto; }
 
 @media (max-width: 880px) { .grid-2 { grid-template-columns: 1fr; } }
+
+.voice-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 12px; }
+.btn-danger { background: #be123c; color: #fff; border: 1px solid #fb718566; border-radius: 8px; padding: 7px 12px; font-weight: 600; cursor: pointer; }
+.crossover-svg-wrap svg { width: 100%; height: auto; display: block; border: 1px solid #243450; border-radius: 8px; }

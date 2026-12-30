@@ -42,9 +42,15 @@
         </div>
 
         <form id="sim-form" class="sim-form">
-          <input id="sim-input" type="text" placeholder="Type what the caller says over the phone..." required />
-          <button type="submit" class="btn-primary">Send Caller Turn</button>
+          <input id="sim-input" type="text" placeholder="Type or speak what the caller says over the phone..." required />
+          <button type="submit" class="btn-primary">Send Turn</button>
         </form>
+
+        <div class="voice-bar" aria-label="Browser Voice & Barge-In Controls">
+          <button id="btn-mic" class="btn-secondary" type="button">🎙️ Speak as Caller</button>
+          <button id="btn-tts-toggle" class="btn-secondary" type="button" data-enabled="true">🔊 Voice Reply: ON</button>
+          <button id="btn-barge-in" class="btn-danger" type="button">⚡ Barge-In Interrupt</button>
+        </div>
 
         <div id="transcript-log" class="transcript-log">
           <div class="msg agent"><strong>TriagePulse:</strong> Hello, this is TriagePulse Clinical Intake. Please tell me your main symptom so I can route you to the fastest safe care.</div>
@@ -84,7 +90,8 @@
 
         <h3>4-Caller Surge Proof: FIFO vs. Static Smith cμ vs. Van Mieghem (1995) Gcμ</h3>
         <button id="btn-surge-demo" class="btn-secondary" type="button">Run Van Mieghem Gcμ Priority Crossover Proof</button>
-        <div id="surge-box" class="flags-box" style="margin-top:8px">Click to compare convex clinical harm C(w)=a·w^p and observe the dynamic Gcμ priority crossover minute.</div>
+        <div id="surge-box" class="flags-box" style="margin-top:8px">Click to compare convex clinical harm C(w)=a·((1+w)^p−1) and plot the exact dynamic Gcμ priority crossover minute.</div>
+        <div id="crossover-svg" class="crossover-svg-wrap" style="margin-top:8px"></div>
 
         <h3>Twilio ConversationRelay TwiML Endpoint</h3>
         <pre class="code-box">POST /twiml  -&gt; &lt;Connect action="/handoff"&gt;&lt;ConversationRelay url="wss://&lt;PUBLIC_HOST&gt;/ws" interruptible="true" reportInputDuringAgentSpeech="any" /&gt;&lt;/Connect&gt;</pre>

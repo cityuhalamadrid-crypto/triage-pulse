@@ -1,5 +1,65 @@
 const byId = (id) => document.getElementById(id);
 const SIM_CALL_SID = `SIM-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+let ttsEnabled = true;
+let localBargeIns = 0;
+
+function speakAgentReply(text) {
+  if (!ttsEnabled || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utt = new SpeechSynthesisUtterance(text);
+    utt.rate = 1.05;
+    window.speechSynthesis.speak(utt);
+  } catch {
+    // ignore speech synthesis restrictions
+  }
+}
+
+function renderCrossoverSvg(d) {
+  const wrap = byId("crossover-svg");
+  if (!wrap || !d?.timeline?.length) return;
+  const pts = d.timeline;
+  const W = 520;
+  const H = 165;
+  const padL = 44;
+  const padR = 16;
+  const padT = 18;
+  const padB = 26;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+  const maxY = Math.max(100, ...pts.flatMap((p) => [p.callerB_gcMu, p.callerD_gcMu])) * 1.08;
+  const minM = pts[0].minute;
+  const maxM = pts[pts.length - 1].minute;
+  const xAt = (m) => padL + ((m - minM) / Math.max(1, maxM - minM)) * innerW;
+  const yAt = (v) => padT + (1 - v / maxY) * innerH;
+
+  const polyB = pts.map((p) => `${xAt(p.minute).toFixed(1)},${yAt(p.callerB_gcMu).toFixed(1)}`).join(" ");
+  const polyD = pts.map((p) => `${xAt(p.minute).toFixed(1)},${yAt(p.callerD_gcMu).toFixed(1)}`).join(" ");
+  const xover = d.crossoverEvent;
+  const xCross = xover ? xAt(xover.minute).toFixed(1) : null;
+  const ptCross = xover ? pts.find((p) => p.minute === xover.minute) : null;
+  const yCross = ptCross ? yAt(ptCross.callerB_gcMu).toFixed(1) : null;
+
+  wrap.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Van Mieghem Gc-mu Priority Crossover Chart">
+      <rect x="0" y="0" width="${W}" height="${H}" rx="8" fill="#070d19" />
+      <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#334155" stroke-width="1" />
+      <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#334155" stroke-width="1" />
+      <polyline fill="none" stroke="#f43f5e" stroke-width="2.6" points="${polyB}" />
+      <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="5 3" points="${polyD}" />
+      ${xCross && yCross ? `
+        <line x1="${xCross}" y1="${padT}" x2="${xCross}" y2="${H - padB}" stroke="#fbbf24" stroke-dasharray="3 3" stroke-width="1.2" />
+        <circle cx="${xCross}" cy="${yCross}" r="5" fill="#fbbf24" stroke="#070d19" stroke-width="1.5" />
+        <text x="${Math.min(W - 115, Number(xCross) + 6)}" y="${Math.max(padT + 12, Number(yCross) - 6)}" fill="#fbbf24" font-size="10" font-weight="700">Crossover t=${xover.minute}m</text>
+      ` : ""}
+      <text x="${padL + 6}" y="${padT + 10}" fill="#fda4af" font-size="10" font-weight="700">— CALL-B (Deteriorating ESI-3, p=2.6)</text>
+      <text x="${padL + 6}" y="${padT + 23}" fill="#7dd3fc" font-size="10">- - CALL-D (Quick ESI-3, arrived t=15m)</text>
+      <text x="${padL}" y="${H - 7}" fill="#94a3b8" font-size="10">t=${minM}m</text>
+      <text x="${W - padR - 30}" y="${H - 7}" fill="#94a3b8" font-size="10">t=${maxM}m</text>
+      <text x="4" y="${padT + 8}" fill="#94a3b8" font-size="9">${Math.round(maxY)}</text>
+      <text x="4" y="${H - padB}" fill="#94a3b8" font-size="9">0</text>
+    </svg>`;
+}
 
 function appendMessage(role, text) {
   const log = byId("transcript-log");
@@ -59,6 +119,7 @@ async function sendTurn(utterance) {
   if (data.ok) {
     appendMessage("agent", data.text);
     updateTelemetryUI(data);
+    speakAgentReply(data.text);
   }
 }
 
@@ -123,13 +184,53 @@ document.addEventListener("DOMContentLoaded", () => {
     byId("flags-box").textContent = "No red-flag symptoms detected yet.";
     if (d.baysSnapshot) updateTelemetryUI({ baysSnapshot: d.baysSnapshot });
   });
+  byId("btn-tts-toggle")?.addEventListener("click", (e) => {
+    ttsEnabled = !ttsEnabled;
+    if (!ttsEnabled && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    e.currentTarget.textContent = ttsEnabled ? "🔊 Voice Reply: ON" : "🔇 Voice Reply: OFF";
+  });
+
+  byId("btn-barge-in")?.addEventListener("click", () => {
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    localBargeIns += 1;
+    byId("barge-pill").textContent = `Barge-Ins: ${localBargeIns}`;
+    appendMessage("caller", "[⚡ BARGE-IN INTERRUPT — Agent TTS aborted mid-sentence]");
+  });
+
+  byId("btn-mic")?.addEventListener("click", (e) => {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      appendMessage("agent", "Browser SpeechRecognition is unavailable here — type or click a preset chip above.");
+      return;
+    }
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    const rec = new SpeechRec();
+    rec.lang = "en-US";
+    rec.interimResults = false;
+    const btn = e.currentTarget;
+    btn.textContent = "🎙️ Listening...";
+    rec.onresult = async (ev) => {
+      const spoken = ev.results?.[0]?.[0]?.transcript || "";
+      btn.textContent = "🎙️ Speak as Caller";
+      if (spoken.trim()) await sendTurn(spoken.trim());
+    };
+    rec.onerror = () => {
+      btn.textContent = "🎙️ Speak as Caller";
+    };
+    rec.onend = () => {
+      btn.textContent = "🎙️ Speak as Caller";
+    };
+    rec.start();
+  });
+
   byId("btn-surge-demo")?.addEventListener("click", async () => {
     const res = await fetch("/api/surge-demo", { method: "POST" });
     const d = await res.json();
     if (d.ok) {
       const xover = d.crossoverEvent ? ` | Crossover: ${d.crossoverEvent.explanation}` : "";
       byId("surge-box").textContent =
-        `Convex Clinical Harm C(w)=a·w^p — FIFO: ${d.fifo.totalConvexHarm} -> Static Smith cμ: ${d.staticCMu.totalConvexHarm} -> Van Mieghem Gcμ: ${d.vanMieghemGcMu.totalConvexHarm} (-${d.harmSavedVsFifoPct}% vs FIFO!)${xover}`;
+        `Convex Clinical Harm C(w)=a·((1+w)^p−1) — FIFO: ${d.fifo.totalConvexHarm} -> Static Smith cμ: ${d.staticCMu.totalConvexHarm} -> Van Mieghem Gcμ: ${d.vanMieghemGcMu.totalConvexHarm} (-${d.harmSavedVsFifoPct}% vs FIFO!)${xover}`;
+      renderCrossoverSvg(d);
     }
   });
 });
