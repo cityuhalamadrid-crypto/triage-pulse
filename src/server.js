@@ -107,8 +107,11 @@ async function streamLlmOrDeterministic(session, userPrompt, scheduler, onToken,
         if (!line.startsWith("data: ")) continue;
         const raw = line.slice(6).trim();
         if (raw === "[DONE]") {
-          if (!signal?.aborted && !session.isTerminal) onToken("", true);
-          return { aborted: false, ...det, text: full || det.text };
+          if (!signal?.aborted && !session.isTerminal) {
+            if (!full.trim()) onToken(det.text, true);
+            else onToken("", true);
+          }
+          return { aborted: false, ...det, text: full.trim() ? full : det.text };
         }
         try {
           const parsed = JSON.parse(raw);
@@ -122,8 +125,11 @@ async function streamLlmOrDeterministic(session, userPrompt, scheduler, onToken,
         }
       }
     }
-    if (!signal?.aborted && !session.isTerminal) onToken("", true);
-    return { aborted: false, ...det, text: full || det.text };
+    if (!signal?.aborted && !session.isTerminal) {
+      if (!full.trim()) onToken(det.text, true);
+      else onToken("", true);
+    }
+    return { aborted: false, ...det, text: full.trim() ? full : det.text };
   } catch (err) {
     if (signal?.aborted || session.isTerminal || err?.name === "AbortError") {
       return { aborted: true, ...det };
@@ -137,16 +143,19 @@ export function createTriagePulseServer() {
   // Strict separation: live phone sessions/bays vs browser simulator sessions/bays
   const liveSessions = new Map();
   const simSessions = new Map();
+  const pendingHandoffs = new Map();
   const liveScheduler = new ClinicalBayScheduler();
   const simScheduler = new ClinicalBayScheduler();
-  const telemetryClients = new Set();
+  const telemetryClients = new Map(); // ws -> { authorizedLive: boolean }
 
   function broadcastTelemetry(event) {
+    const isLivePhone = event.source === "phone";
     const payload = JSON.stringify({ ...event, ts: new Date().toISOString() });
-    for (const client of telemetryClients) {
-      if (client.readyState === 1) {
-        client.send(payload);
-      }
+    for (const [client, meta] of telemetryClients.entries()) {
+      if (client.readyState !== 1) continue;
+      // Strict privacy boundary: unauthenticated public telemetry NEVER receives live phone clinical events
+      if (isLivePhone && !meta.authorizedLive) continue;
+      client.send(payload);
     }
   }
 
@@ -178,6 +187,7 @@ export function createTriagePulseServer() {
     if (!session || session.isTerminal) return false;
     session.isTerminal = true;
     session.stage = "HANDOFF_REQUESTED";
+    pendingHandoffs.set(session.callSid, { reason, createdAt: Date.now(), ...handoffPayload });
 
     if (session.abortController) {
       session.abortController.abort();
@@ -199,7 +209,10 @@ export function createTriagePulseServer() {
   }
 
   function validateTwilioWebhook(req, rawBody = "", protoOverride = null) {
-    if (!process.env.TWILIO_AUTH_TOKEN) return true;
+    if (!process.env.TWILIO_AUTH_TOKEN) {
+      // Fail closed by default unless explicit local-dev/test flag is enabled
+      return process.env.ALLOW_INSECURE_LOCAL_DEV === "1";
+    }
     const params = rawBody ? Object.fromEntries(new URLSearchParams(rawBody)) : {};
     const sig = req.headers["x-twilio-signature"];
     const proto = protoOverride || req.headers["x-forwarded-proto"] || "https";
@@ -269,6 +282,20 @@ export function createTriagePulseServer() {
         res.end("Invalid Twilio signature");
         return;
       }
+      const params = Object.fromEntries(new URLSearchParams(rawBody));
+      const callSid = params.CallSid || "";
+      const sessionStatus = String(params.SessionStatus || "").toLowerCase();
+      const pending = callSid ? pendingHandoffs.get(callSid) : null;
+      if (callSid) pendingHandoffs.delete(callSid);
+
+      // Only dial nurse when a genuine pending handoff was requested (never on failed/normal-ended sessions)
+      if (!pending || sessionStatus === "failed") {
+        const endXml = `<?xml version="1.0" encoding="UTF-8"?>\n<Response><Hangup/></Response>`;
+        res.writeHead(200, { "Content-Type": "text/xml; charset=utf-8" });
+        res.end(endXml);
+        return;
+      }
+
       const nurseNumber = process.env.NURSE_HANDOFF_NUMBER || "";
       const twiml = nurseNumber
         ? `<?xml version="1.0" encoding="UTF-8"?>\n<Response><Say>Connecting you to the on-call triage nurse now.</Say><Dial>${escapeXml(nurseNumber)}</Dial></Response>`
@@ -428,21 +455,19 @@ export function createTriagePulseServer() {
       }
       wssRelay.handleUpgrade(req, socket, head, (ws) => wssRelay.emit("connection", ws, req));
     } else if (url.pathname === "/telemetry") {
-      // Optional TELEMETRY_API_KEY gate for live clinical deployments
       const telKey = process.env.TELEMETRY_API_KEY;
-      if (telKey && url.searchParams.get("token") !== telKey) {
-        socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUnauthorized telemetry client");
-        socket.destroy();
-        return;
-      }
-      wssTelemetry.handleUpgrade(req, socket, head, (ws) => wssTelemetry.emit("connection", ws, req));
+      const authorizedLive = Boolean(telKey && url.searchParams.get("token") === telKey);
+      wssTelemetry.handleUpgrade(req, socket, head, (ws) => {
+        ws._authorizedLive = authorizedLive;
+        wssTelemetry.emit("connection", ws, req);
+      });
     } else {
       socket.destroy();
     }
   });
 
   wssTelemetry.on("connection", (ws) => {
-    telemetryClients.add(ws);
+    telemetryClients.set(ws, { authorizedLive: Boolean(ws._authorizedLive) });
     ws.send(
       JSON.stringify({
         type: "connected",

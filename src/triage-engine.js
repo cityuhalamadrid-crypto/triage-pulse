@@ -15,11 +15,22 @@ import {
 export { ClinicalBayScheduler, createInitialBays, simulateVanMieghemSurge };
 export const CLINICAL_BAYS = createInitialBays();
 
+function normalizeClinicalText(text) {
+  return String(text || "")
+    .replace(/[\u2018\u2019\u201B\u02BC]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"');
+}
+
+const NEGATABLE_SYMPTOM =
+  "(?:chest pain|crushing chest|chest tightness|shortness of breath|trouble breathing|stroke|heavy bleeding|seizure|fever|vomiting|abdominal pain|dizziness)";
+
 export function stripNegatedClauses(text) {
-  return String(text || "").replace(
-    /\b(?:no|not|never|without|denies|denied|negative for)\s+(?:any\s+|having\s+|experiencing\s+|feeling\s+)?(?:chest pain|crushing chest|chest tightness|shortness of breath|trouble breathing|stroke|heavy bleeding|seizure|fever|vomiting|abdominal pain|dizziness)\b/gi,
-    " [NEGATED_SYMPTOM] ",
+  const norm = normalizeClinicalText(text);
+  const re = new RegExp(
+    `\\b(?:no|not|never|without|denies|denied|negative for)\\s+(?:any\\s+|having\\s+|experiencing\\s+|feeling\\s+)?${NEGATABLE_SYMPTOM}(?:\\s+(?:or|and|nor)\\s+(?:any\\s+)?${NEGATABLE_SYMPTOM})*\\b`,
+    "gi",
   );
+  return norm.replace(re, " [NEGATED_SYMPTOM] ");
 }
 
 const RED_FLAG_RULES = [
@@ -30,7 +41,7 @@ const RED_FLAG_RULES = [
     convexityP: 2.2,
     expectedServiceHrs: 0.75,
     label: "Unresponsive / Not Breathing / Immediate Airway Threat",
-    pattern: /\b(not breathing|stopped breathing|unconscious|unresponsive|blue lips|choking|cardiac arrest|no pulse)\b/i,
+    pattern: /\b(not breathing|isn't breathing|is not breathing|stopped breathing|unconscious|unresponsive|blue lips|choking|cardiac arrest|no pulse)\b/i,
     immediateAction: "WARM_HANDOFF_EMERGENCY",
   },
   {
@@ -122,14 +133,18 @@ export function classifyEsiTriage(transcriptHistory) {
   }
 
   const painMatches = [...cleanedFull.matchAll(/\b(10|[0-9])\s*(?:out of|\/)\s*10\b/gi)];
-  const painScore = painMatches.length > 0 ? Number(painMatches[painMatches.length - 1][1]) : null;
-  if (painScore !== null && painScore >= 8 && (esiLevel === null || esiLevel > 2)) {
+  const allPainScores = painMatches.map((m) => Number(m[1]));
+  const painScore = allPainScores.length > 0 ? allPainScores[allPainScores.length - 1] : null;
+  const maxPainScore = allPainScores.length > 0 ? Math.max(...allPainScores) : null;
+  // High-water-mark clinical safety invariant: once severe pain (>=8/10) is reported,
+  // never auto-downgrade out of ESI-2 without live clinician evaluation!
+  if (maxPainScore !== null && maxPainScore >= 8 && (esiLevel === null || esiLevel > 2)) {
     esiLevel = 2;
     holdingCostPerHr = Math.max(holdingCostPerHr, 380);
     convexityP = 2.0;
     expectedServiceHrs = 0.55;
     immediateAction = "PRIORITY_ER_QUEUE";
-    matchedFlags.push({ id: "severe_pain_8_plus", label: `Severe Pain Reported (${painScore}/10)`, esiLevel: 2 });
+    matchedFlags.push({ id: "severe_pain_8_plus", label: `Severe Pain Reported (Peak ${maxPainScore}/10)`, esiLevel: 2 });
   }
 
   const serviceRateMu = Number((1 / expectedServiceHrs).toFixed(2));
@@ -207,7 +222,17 @@ export function compareFifoVsCMu(waitingPatients) {
  * and connected to the live stateful ClinicalBayScheduler (passes real session.callSid!).
  */
 export function buildDeterministicVoiceReply(session, userUtterance, scheduler) {
-  session.transcripts.push(userUtterance);
+  const prevStage = session.stage;
+  let recordedUtterance = normalizeClinicalText(userUtterance).trim();
+  // If we just asked for a 0-10 pain score and caller answered with a bare number (e.g. "9" or "it's 7"),
+  // normalize it to "<N>/10" so the deterministic classifier & audit log capture it cleanly.
+  if (prevStage === "AWAITING_PAIN_SCORE") {
+    const bareNum = recordedUtterance.match(/^(?:about\s+|around\s+|it'?s\s+(?:a\s+)?)?(10|[0-9])(?:\s*\.?\s*)?$/i);
+    if (bareNum) {
+      recordedUtterance = `${bareNum[1]}/10`;
+    }
+  }
+  session.transcripts.push(recordedUtterance);
   const triage = classifyEsiTriage(session.transcripts);
   const dispatch =
     scheduler instanceof ClinicalBayScheduler
@@ -230,8 +255,8 @@ export function buildDeterministicVoiceReply(session, userUtterance, scheduler) 
 
   // 2. Spoken live-nurse transfer request (explicitly during transfer confirmation or anytime)
   if (
-    NURSE_REQUEST_RE.test(userUtterance) ||
-    (session.stage === "AWAITING_TRANSFER_CONFIRMATION" && AFFIRMATIVE_RE.test(userUtterance))
+    NURSE_REQUEST_RE.test(recordedUtterance) ||
+    (prevStage === "AWAITING_TRANSFER_CONFIRMATION" && AFFIRMATIVE_RE.test(recordedUtterance))
   ) {
     session.stage = "HANDOFF_REQUESTED";
     return {
@@ -242,23 +267,24 @@ export function buildDeterministicVoiceReply(session, userUtterance, scheduler) 
     };
   }
 
-  // 3. Callback consent confirmation in ESI-4
-  if (session.stage === "AWAITING_CALLBACK_CONSENT" && AFFIRMATIVE_RE.test(userUtterance)) {
-    session.stage = "QUEUED";
-    return {
-      text: "Your telehealth callback spot is confirmed. A nurse will call you back shortly, or press 0 anytime if your symptoms worsen.",
-      triage,
-      dispatch,
-      handoffAction: null,
-    };
-  }
-
+  // 3. ESI-2 MUST ALWAYS preempt routine callback consent (e.g. "Rash" -> "Yes, I have chest pain")!
   if (triage.esiLevel === 2) {
     session.stage = "AWAITING_TRANSFER_CONFIRMATION";
     return {
       text: dispatch.overflowQueued
         ? "Those symptoms need urgent emergency evaluation. All emergency bays are currently full, so I placed you at top priority in our emergency queue. Should I connect you to a live nurse now?"
         : "Those symptoms need urgent emergency evaluation. I have reserved a priority emergency slot for you. Are you able to reach the emergency department safely, or should I connect you to a live nurse now?",
+      triage,
+      dispatch,
+      handoffAction: null,
+    };
+  }
+
+  // 4. Callback consent confirmation ONLY when still low-acuity (ESI-4)
+  if (prevStage === "AWAITING_CALLBACK_CONSENT" && AFFIRMATIVE_RE.test(recordedUtterance)) {
+    session.stage = "QUEUED";
+    return {
+      text: "Your telehealth callback spot is confirmed. A nurse will call you back shortly, or press 0 anytime if your symptoms worsen.",
       triage,
       dispatch,
       handoffAction: null,

@@ -1,4 +1,5 @@
 const byId = (id) => document.getElementById(id);
+const SIM_CALL_SID = `SIM-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
 
 function appendMessage(role, text) {
   const log = byId("transcript-log");
@@ -52,7 +53,7 @@ async function sendTurn(utterance) {
   const res = await fetch("/api/simulate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ callSid: "SIM-CALL-001", utterance }),
+    body: JSON.stringify({ callSid: SIM_CALL_SID, utterance }),
   });
   const data = await res.json();
   if (data.ok) {
@@ -106,7 +107,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const res = await fetch("/api/reset-sim", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ callSid: "SIM-CALL-001" }),
+      body: JSON.stringify({ callSid: SIM_CALL_SID }),
     });
     const d = await res.json();
     byId("transcript-log").innerHTML =

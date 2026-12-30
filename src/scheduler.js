@@ -109,7 +109,9 @@ export class ClinicalBayScheduler {
       this.promoteNextFromTier(heldBay.tier, nowMs);
     }
 
-    // Remove any stale queue entry for this callSid
+    // Preserve original queue arrival timestamp if caller is already waiting in this tier
+    const existingEntry = this.waitQueues[requiredTier].find((q) => q.callSid === callSid);
+    const preservedArrivedAtMs = existingEntry ? existingEntry.arrivedAtMs : nowMs;
     this.removeFromAllQueues(callSid);
 
     const eligibleFree = this.bays.filter((b) => !b.occupiedBy && b.tier === requiredTier);
@@ -143,7 +145,7 @@ export class ClinicalBayScheduler {
       p: triageResult.convexityP ?? (triageResult.esiLevel <= 2 ? 2.0 : triageResult.esiLevel === 3 ? 1.8 : 1.2),
       mu: triageResult.serviceRateMu,
       cMuScore: triageResult.cMuScore,
-      arrivedAtMs: nowMs,
+      arrivedAtMs: preservedArrivedAtMs,
     };
     queue.push(entry);
     this.sortTierQueue(requiredTier, nowMs);
@@ -258,11 +260,11 @@ export function simulateVanMieghemSurge(customCallers = null) {
     },
     {
       id: "CALL-D",
-      label: "Moderate Migraine / Sprain (Arrived t=33m, quick service)",
+      label: "Moderate Migraine / Sprain (Arrived t=15m, quick service)",
       esiLevel: 3,
-      arrivalHrs: 0.55,
+      arrivalHrs: 0.25,
       serviceHrs: 0.16,
-      a: 290,
+      a: 380,
       p: 1.15,
     },
   ];
@@ -332,19 +334,22 @@ export function simulateVanMieghemSurge(customCallers = null) {
   const staticCMu = runPolicy("CMU");
   const vanMieghemGcMu = runPolicy("GCMU");
 
-  // Compute exact priority crossover curve between CALL-B (deteriorating ESI-3) and CALL-D (quick ESI-3)
+  // Compute exact priority crossover curve ONLY for minutes when BOTH CALL-B and CALL-D have arrived!
   const callerB = callers.find((c) => c.id === "CALL-B");
   const callerD = callers.find((c) => c.id === "CALL-D");
   const timeline = [];
   let crossoverMinute = null;
   if (callerB && callerD) {
-    for (let m = 0; m <= 60; m += 5) {
+    const startMin = Math.ceil(Math.max(callerB.arrivalHrs, callerD.arrivalHrs) * 60);
+    let sawDBeforeB = false;
+    for (let m = startMin; m <= 90; m += 3) {
       const tHrs = m / 60;
-      const wB = Math.max(1 / 60, tHrs - callerB.arrivalHrs);
-      const wD = Math.max(1 / 60, Math.max(0, tHrs - callerD.arrivalHrs));
+      const wB = tHrs - callerB.arrivalHrs;
+      const wD = tHrs - callerD.arrivalHrs;
       const idxB = Number(computeGcMuIndex(callerB.a, callerB.p, 1 / callerB.serviceHrs, wB).toFixed(1));
       const idxD = Number(computeGcMuIndex(callerD.a, callerD.p, 1 / callerD.serviceHrs, wD).toFixed(1));
-      if (crossoverMinute === null && idxB > idxD) {
+      if (idxD >= idxB) sawDBeforeB = true;
+      if (crossoverMinute === null && sawDBeforeB && idxB > idxD) {
         crossoverMinute = m;
       }
       timeline.push({ minute: m, callerB_gcMu: idxB, callerD_gcMu: idxD });
