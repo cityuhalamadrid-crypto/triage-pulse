@@ -272,8 +272,8 @@ export function buildDeterministicVoiceReply(session, userUtterance, scheduler) 
     session.stage = "AWAITING_TRANSFER_CONFIRMATION";
     return {
       text: dispatch.overflowQueued
-        ? "Those symptoms need urgent emergency evaluation. All emergency bays are currently full, so I placed you at top priority in our emergency queue. Should I connect you to a live nurse now?"
-        : "Those symptoms need urgent emergency evaluation. I have reserved a priority emergency slot for you. Are you able to reach the emergency department safely, or should I connect you to a live nurse now?",
+        ? "Those symptoms need urgent emergency evaluation. This is a clinical intake prototype—I have flagged your case at top priority in the queue. Should I transfer your call to our live operator now?"
+        : "Those symptoms need urgent emergency evaluation. This is a clinical intake prototype—I have logged a priority urgent summary for you. Should I transfer your call to a live operator now?",
       triage,
       dispatch,
       handoffAction: null,
@@ -284,7 +284,7 @@ export function buildDeterministicVoiceReply(session, userUtterance, scheduler) 
   if (prevStage === "AWAITING_CALLBACK_CONSENT" && AFFIRMATIVE_RE.test(recordedUtterance)) {
     session.stage = "QUEUED";
     return {
-      text: "Your telehealth callback spot is confirmed. A nurse will call you back shortly, or press 0 anytime if your symptoms worsen.",
+      text: "Thank you. Your simulated telehealth callback request has been logged in our intake queue. Press 0 anytime to request a live operator.",
       triage,
       dispatch,
       handoffAction: null,
