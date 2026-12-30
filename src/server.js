@@ -147,6 +147,16 @@ export function createTriagePulseServer() {
   const liveScheduler = new ClinicalBayScheduler();
   const simScheduler = new ClinicalBayScheduler();
   const telemetryClients = new Map(); // ws -> { authorizedLive: boolean }
+  const SIM_SESSION_TTL_MS = 15 * 60 * 1000;
+
+  function pruneExpiredSimSessions(nowMs = Date.now()) {
+    for (const [sid, s] of simSessions.entries()) {
+      if (nowMs - (s.lastActivityMs || 0) > SIM_SESSION_TTL_MS) {
+        simSessions.delete(sid);
+        simScheduler.releaseCall(sid, nowMs);
+      }
+    }
+  }
 
   function broadcastTelemetry(event) {
     const isLivePhone = event.source === "phone";
@@ -173,6 +183,7 @@ export function createTriagePulseServer() {
       dispatch: null,
       interruptCount: 0,
       lastTtftMs: 0,
+      lastActivityMs: Date.now(),
       abortController: null,
     };
     store.set(callSid, session);
@@ -224,20 +235,21 @@ export function createTriagePulseServer() {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
     if (req.method === "GET" && url.pathname === "/health") {
+      pruneExpiredSimSessions();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           status: "ok",
-          service: "TriagePulse ConversationRelay v3",
+          service: "TriagePulse ConversationRelay v5",
           activeCalls: liveSessions.size,
           activeSimSessions: simSessions.size,
-          liveBays: liveScheduler.getSnapshot(),
         }),
       );
       return;
     }
 
     if (req.method === "GET" && url.pathname === "/api/bays") {
+      pruneExpiredSimSessions();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, simBays: simScheduler.getSnapshot() }));
       return;
@@ -265,7 +277,7 @@ export function createTriagePulseServer() {
         `<?xml version="1.0" encoding="UTF-8"?>\n` +
         `<Response>\n` +
         `  <Connect action="${escapeXml(handoffUrl)}">\n` +
-        `    <ConversationRelay url="${escapeXml(wsUrl)}" welcomeGreeting="${escapeXml(welcome)}" dtmfDetection="true" interruptible="true" reportInputDuringAgentSpeech="any" />\n` +
+        `    <ConversationRelay url="${escapeXml(wsUrl)}" welcomeGreeting="${escapeXml(welcome)}" dtmfDetection="true" interruptible="true" partialPrompts="true" reportInputDuringAgentSpeech="any" />\n` +
         `  </Connect>\n` +
         `</Response>`;
       res.writeHead(200, { "Content-Type": "text/xml; charset=utf-8" });
@@ -319,7 +331,9 @@ export function createTriagePulseServer() {
           res.end(JSON.stringify({ ok: false, error: "utterance is required" }));
           return;
         }
+        pruneExpiredSimSessions();
         const session = simSessions.get(callSid) || createSession(simSessions, callSid, "Web Simulator");
+        session.lastActivityMs = Date.now();
         const t0 = performance.now();
         const reply = buildDeterministicVoiceReply(session, utterance, simScheduler);
         const ttftMs = Math.max(1, Math.round(performance.now() - t0));
@@ -561,30 +575,16 @@ export function createTriagePulseServer() {
       if (msg.type === "prompt") {
         const piece = String(msg.voicePrompt || "").trim();
         if (msg.last === false) {
-          // Handle both cumulative interim updates (overwrite) and incremental fragments
+          // With partialPrompts="true", interim prompts are provisional revisions — overwrite, never blindly concatenate!
           if (piece) {
-            if (session.lastPartialPrompt && piece.toLowerCase().startsWith(session.lastPartialPrompt.toLowerCase())) {
-              session.lastPartialPrompt = piece;
-            } else if (session.lastPartialPrompt) {
-              session.lastPartialPrompt = `${session.lastPartialPrompt} ${piece}`;
-            } else {
-              session.lastPartialPrompt = piece;
-            }
+            session.lastPartialPrompt = piece;
           }
           return;
         }
 
-        // Final prompt chunk: combine cleanly without duplicating cumulative prefix
-        let userText = "";
-        if (piece && session.lastPartialPrompt) {
-          userText = piece.toLowerCase().startsWith(session.lastPartialPrompt.toLowerCase())
-            ? piece
-            : `${session.lastPartialPrompt} ${piece}`;
-        } else {
-          userText = piece || session.lastPartialPrompt;
-        }
+        // Final prompt (last !== false) is the authoritative committed utterance from Twilio STT
+        const userText = (piece || session.lastPartialPrompt || "").trim();
         session.lastPartialPrompt = "";
-        userText = userText.trim();
         if (!userText) return;
 
         if (session.abortController) session.abortController.abort();

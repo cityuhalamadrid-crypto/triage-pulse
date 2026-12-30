@@ -118,6 +118,9 @@ test("Fail-closed /ws & /handoff auth, pending-handoff validation, DTMF 0 termin
     // 2. Enable local dev mode for integration verification
     process.env.ALLOW_INSECURE_LOCAL_DEV = "1";
 
+    const twimlXml = await (await fetch(`http://127.0.0.1:${port}/twiml`, { method: "POST" })).text();
+    assert.ok(twimlXml.includes('partialPrompts="true"'));
+
     // /handoff without a pending handoff must return <Hangup/>, NEVER <Dial>
     const spuriousHandoff = await (
       await fetch(`http://127.0.0.1:${port}/handoff`, {
@@ -147,7 +150,7 @@ test("Fail-closed /ws & /handoff auth, pending-handoff validation, DTMF 0 termin
     ).json();
     assert.equal(resetRes.baysSnapshot.totalOccupied, 0);
 
-    // 4. Live WS DTMF 0 terminal lock -> 0 post-end tokens + legitimate /handoff returns <Dial>
+    // 4. Live WS: revised interim denial MUST NOT concatenate discarded interim assertion, then DTMF 0 terminal lock
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     await new Promise((resolve, reject) => {
       ws.addEventListener("open", resolve, { once: true });
@@ -158,6 +161,13 @@ test("Fail-closed /ws & /handoff auth, pending-handoff validation, DTMF 0 termin
     ws.addEventListener("message", (ev) => received.push(JSON.parse(String(ev.data))));
 
     ws.send(JSON.stringify({ type: "setup", callSid: "CA_LIVE_DTMF", from: "+85212345678" }));
+    // Interim says "I have chest pain" -> final revises to "I have no chest pain" -> MUST NOT escalate to ESI-2!
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "I have chest pain", last: false }));
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "I have no chest pain", last: true }));
+    await new Promise((r) => setTimeout(r, 40));
+    const replyText = received.filter((m) => m.type === "text").map((m) => m.token).join("");
+    assert.ok(!replyText.includes("emergency evaluation"), "Revised interim denial must not trigger ESI-2");
+
     ws.send(JSON.stringify({ type: "dtmf", digit: "0" }));
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Hello are you there", last: true }));
 
@@ -180,7 +190,7 @@ test("Fail-closed /ws & /handoff auth, pending-handoff validation, DTMF 0 termin
 
     const health = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
     assert.equal(health.activeCalls, 0);
-    assert.equal(health.liveBays.totalOccupied, 0);
+    assert.equal(health.liveBays, undefined, "Public /health must never leak live bay call IDs");
   } finally {
     server.close();
     if (prevAllow === undefined) delete process.env.ALLOW_INSECURE_LOCAL_DEV;
