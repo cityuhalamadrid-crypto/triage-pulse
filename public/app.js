@@ -98,6 +98,18 @@ function updateTelemetryUI(data) {
   if (data.stage) {
     byId("m-stage").textContent = data.stage;
   }
+  if (data.handoffAction || data.stage === "HANDOFF_REQUESTED") {
+    const card = byId("handoff-card");
+    const ackBtn = byId("btn-ack-handoff");
+    if (card) {
+      const flags = (data.triage?.matchedFlags || []).map((f) => f.label).join("; ") || "Caller requested live operator";
+      card.textContent =
+        `[HANDOFF PACKET · ${new Date().toISOString()}] Action: ${data.handoffAction || "LIVE_NURSE_TRANSFER"} | ` +
+        `ESI: ${data.triage?.esiLevel ?? "UNASSESSED"} | Peak Pain: ${data.triage?.painScore ?? "N/A"}/10 | ` +
+        `Reason: ${flags} | Status: AWAITING OPERATOR ACK`;
+    }
+    if (ackBtn) ackBtn.hidden = false;
+  }
   if (data.baysSnapshot) {
     const s = data.baysSnapshot;
     const summary = s.bays
@@ -164,6 +176,14 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".btn-chip").forEach((btn) => {
     btn.addEventListener("click", () => sendTurn(btn.dataset.text));
   });
+  byId("btn-ack-handoff")?.addEventListener("click", (e) => {
+    const card = byId("handoff-card");
+    if (card && !card.textContent.includes("ACKNOWLEDGED")) {
+      card.textContent = card.textContent.replace("AWAITING OPERATOR ACK", `ACKNOWLEDGED BY OPERATOR @ ${new Date().toISOString()}`);
+    }
+    e.currentTarget.hidden = true;
+  });
+
   byId("btn-reset").addEventListener("click", async () => {
     const res = await fetch("/api/reset-sim", {
       method: "POST",
